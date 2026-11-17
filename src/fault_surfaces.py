@@ -54,9 +54,9 @@
 #   <output>.faults         index of the fault at the nearest sample of every cell, 0 elsewhere (float32)
 #   <output>.faults.vtk     fault polylines (2D) or triangulated surfaces (3D) as legacy VTK polydata, with point
 #                           attributes fault (index), probability (SCF-Net), dip[, strike][, score (with --vote)], which
-#                           ParaView or pyvista display and color; points (x2, -x1, 0) in 2D and (x2, x3, -x1) in 3D,
-#                           in samples, so that depth points down (the strike is the azimuth when x2 points east and x3
-#                           north)
+#                           ParaView or pyvista display and color; points (X, Y, Z) = (x3, x2, -x1) in 3D and (0, x2,
+#                           -x1) in 2D, in samples, so that x1 points down and x1, x2, x3 form a right-handed frame (the
+#                           strike is the angle from x3 toward x2, counterclockwise from X when seen from above)
 #   <output>.faults.h5      with --h5: the faults in HDF5: nvertex, the coordinates x1, x2[, x3] of the vertices in
 #                           samples, their attributes (fault, probability, dip[, strike][, score]), and ntriangle and
 #                           triangles (3D, ntriangle x 3) or nsegment and segments (2D, nsegment x 2), as 0-based
@@ -614,29 +614,25 @@ def mesh_faults(x, fault, normal, onormal, fields, max_hole, close=1, max_angle=
 
 def display_frame(x):
     """
-    Display coordinates of positions x (..., ndim) in samples, for ParaView or pyvista, with depth downward: (x2, -x1, 0)
-    in 2D; (x2, x3, -x1) in 3D, where the strike is the azimuth when x2 points east and x3 north.
+    Display coordinates (X, Y, Z) of positions x (..., ndim) in samples: (x3, x2, -x1) in 3D and (0, x2, -x1) in 2D, so
+    that x1 points down and x1, x2, x3 form a right-handed frame.
     """
 
-    if x.shape[-1] == 2:
-        return np.stack([x[..., 1], -x[..., 0], np.zeros(x.shape[:-1])], -1)
-    return np.stack([x[..., 1], x[..., 2], -x[..., 0]], -1)
+    return np.concatenate([np.zeros(x.shape[:-1] + (3 - x.shape[-1],)), x[..., :0:-1], -x[..., :1]], -1)
 
 
 def display_grid(arrays):
-    """Arrays (name: array of shape (n1, n2[, n3])) as a pyvista ImageData in the display frame of display_frame."""
+    """
+    Arrays (name: array of shape (n1, n2[, n3])) as a pyvista ImageData in the frame of display_frame: the samples at
+    (X, Y, Z) = (x3, x2, -x1), or (0, x2, -x1) in 2D. VTK runs X fastest and Z upward, so the points are the arrays
+    reversed along x1, in C order.
+    """
 
     import pyvista as pv
     shape = next(iter(arrays.values())).shape
-    n1 = shape[0]
-    if len(shape) == 2:
-        grid = pv.ImageData(dimensions=(shape[1], n1, 1), origin=(0.0, -(n1 - 1.0), 0.0))
-        order = lambda a: a[::-1]
-    else:
-        grid = pv.ImageData(dimensions=(shape[1], shape[2], n1), origin=(0.0, 0.0, -(n1 - 1.0)))
-        order = lambda a: a[::-1].transpose(0, 2, 1)
+    grid = pv.ImageData(dimensions=(1,) * (3 - len(shape)) + tuple(shape[::-1]), origin=(0.0, 0.0, -(shape[0] - 1.0)))
     for name, a in arrays.items():
-        grid.point_data[name] = np.ascontiguousarray(order(a), dtype=np.float32).ravel()
+        grid.point_data[name] = np.ascontiguousarray(a[::-1], dtype=np.float32).ravel()
     return grid
 
 
@@ -793,8 +789,8 @@ def figure_3d(filename, image, vtkfile, attribute):
     v = 2.5 * np.sqrt(np.mean(image**2))
     pl = pv.Plotter(off_screen=True, window_size=(1400, 1100))
     pl.set_background('white')
-    # bottom of the volume, and its faces at x2 = 0 and x3 = 0
-    for voi in [(0, n2 - 1, 0, n3 - 1, 0, 0), (0, 0, 0, n3 - 1, 0, n1 - 1), (0, n2 - 1, 0, 0, 0, n1 - 1)]:
+    # bottom of the volume, and its faces at x2 = 0 and x3 = 0 (the grid indices run along x3, x2 and -x1)
+    for voi in [(0, n3 - 1, 0, n2 - 1, 0, 0), (0, n3 - 1, 0, 0, 0, n1 - 1), (0, 0, 0, n2 - 1, 0, n1 - 1)]:
         pl.add_mesh(grid.extract_subset(voi), scalars='image', cmap='gray', clim=(-v, v), show_scalar_bar=False)
     mesh = pv.read(vtkfile)
     if mesh.n_points > 0:
@@ -803,7 +799,8 @@ def figure_3d(filename, image, vtkfile, attribute):
                     show_scalar_bar=attribute != 'fault',
                     scalar_bar_args={'title': LABELS[attribute], 'color': 'black', 'font_family': 'arial', 'n_labels': 5,
                                      'fmt': '%.0f' if attribute in ('dip', 'strike') else '%.1f'})
-    pl.camera_position = [(2.4 * n2, 2.4 * n3, 1.6 * n1), (0.5 * n2, 0.5 * n3, -0.5 * n1), (0.0, 0.0, 1.0)]
+    # the camera above the corner at the largest x2 and x3
+    pl.camera_position = [(2.4 * n3, 2.4 * n2, 1.6 * n1), (0.5 * n3, 0.5 * n2, -0.5 * n1), (0.0, 0.0, 1.0)]
     pl.screenshot(filename)
     pl.close()
 
