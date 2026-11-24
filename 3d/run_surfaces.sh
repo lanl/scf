@@ -14,6 +14,10 @@
 #                                   frame of the faults (ParaView)
 #   f3.<mode>.faults.png            fault surfaces with image slices, colored by $color
 #   f3.<mode>.faults.txt, .json     cells of the faults, and a summary of every fault
+#   f3.<mode>.patches.vtk, .txt, .h5, .png
+#                                   with patches: the faults as planar patches with constant attributes (an
+#                                   ensemble of discrete fractures), a table of the patches, the patches in HDF5,
+#                                   and their figure
 #
 set -e
 [ -f generate_data.py ] || { echo "Run this script in the 3d directory"; exit 1; }
@@ -45,6 +49,21 @@ max_hole=50                     # largest hole inside a fault surface that is fi
 # isolated responses; it scores the faults relative to the strongest one, so it drops small faults, and needs
 # lower=0.65 and upper=0.8
 vote=""                         # "--vote" to vote
+
+# Positions of the outputs: sample x lies at o + d x along every axis (e.g., in meters or milliseconds); the
+# parameters above stay in samples
+o1=0; o2=0; o3=0                # positions of the first samples along x1, x2, x3
+d1=1; d2=1; d3=1                # sampling intervals along x1, x2, x3
+
+# Planar patches (second-step approximation): every fault split into planar patches with constant dip, strike,
+# and mean probability, e.g., an ensemble of discrete fractures from a surface inferred from many microseismic
+# events; parts of a fault too curved for the tolerances at the smallest size are dropped
+patches=""                      # "--patches" for the patches
+patch_angle=10                  # largest RMS angle between a fault and the plane of its patch, degrees
+patch_distance=1.0              # largest RMS distance of a fault from the plane of its patch, samples
+patch_size=100                  # smallest patch, square samples
+patch_length=0                  # largest extent of a patch, samples (0: no limit); smaller values give an
+                                # ensemble of smaller fractures
 
 # Figure: attribute that colors the faults
 color=dip                       # fault, probability, dip, or strike
@@ -86,4 +105,6 @@ python ../src/fault_surfaces.py --fsem=$out/f3.$mode.fsem --fdip=$out/f3.$mode.f
 	--lower=$lower --upper=$upper --min_cells=$min_cells \
 	--max_gap=$max_gap --max_planar=$max_planar --max_ddip=$max_ddip --max_dstrike=$max_dstrike \
 	--smooth_surface=$smooth_surface --max_hole=$max_hole $vote --color=$color --volume --h5 \
+	--o1=$o1 --o2=$o2 --o3=$o3 --d1=$d1 --d2=$d2 --d3=$d3 \
+	$patches --patch_angle=$patch_angle --patch_distance=$patch_distance --patch_size=$patch_size --patch_length=$patch_length \
 	$surfaces --event_radius=$event_radius

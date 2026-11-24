@@ -15,6 +15,9 @@
 #                                   the faults (ParaView)
 #   opunake.<mode>.faults.txt, .json
 #                                   cells of the faults, and a summary of every fault
+#   opunake.<mode>.patches.vtk, .txt, .h5, .png
+#                                   with patches: the faults as straight segments with constant attributes, a
+#                                   table of the segments, the segments in HDF5, and their figure
 #
 set -e
 [ -f generate_data.py ] || { echo "Run this script in the 2d directory"; exit 1; }
@@ -43,6 +46,21 @@ smooth_surface=4                # radius, in samples, of the local line fits tha
 # Noisy fault probability (e.g., of the seismicity-only mode): optimal surface voting favors continuous faults over
 # isolated responses; it needs lower=0.65 and upper=0.8
 vote=""                         # "--vote" to vote
+
+# Positions of the outputs: sample x lies at o + d x along every axis (e.g., in meters or milliseconds); the
+# parameters above stay in samples
+o1=0; o2=0                      # positions of the first samples along x1, x2
+d1=1; d2=1                      # sampling intervals along x1, x2
+
+# Planar patches (second-step approximation): every fault split into planar patches with constant dip, strike,
+# and mean probability, e.g., an ensemble of discrete fractures from a surface inferred from many microseismic
+# events; parts of a fault too curved for the tolerances at the smallest size are dropped
+patches=""                      # "--patches" for the patches
+patch_angle=10                  # largest RMS angle between a fault and the plane of its patch, degrees
+patch_distance=1.0              # largest RMS distance of a fault from the plane of its patch, samples
+patch_size=10                   # smallest patch, samples
+patch_length=0                  # largest extent of a patch, samples (0: no limit); smaller values give an
+                                # ensemble of smaller fractures
 
 # Figure: attribute that colors the faults
 color=dip                       # fault, probability, or dip
@@ -76,4 +94,6 @@ python ../src/fault_surfaces.py --fsem=$out/opunake.$mode.fsem --fdip=$out/opuna
 	--lower=$lower --upper=$upper --min_cells=$min_cells \
 	--max_gap=$max_gap --max_planar=$max_planar --max_ddip=$max_ddip \
 	--smooth_surface=$smooth_surface $vote --color=$color --h5 --volume \
+	--o1=$o1 --o2=$o2 --d1=$d1 --d2=$d2 \
+	$patches --patch_angle=$patch_angle --patch_distance=$patch_distance --patch_size=$patch_size --patch_length=$patch_length \
 	$surfaces --event_radius=$event_radius

@@ -33,6 +33,19 @@
 #            collect many votes and isolated discontinuities few. It suits a noisy fault probability: on a sharp one,
 #            it gives about the same faults in 2D, and drops the smaller faults in 3D, as the votes scale with the size
 #            of a fault
+#   patches  optional (--patches), after the mesh: a second-step approximation of every fault by planar patches with
+#            constant attributes, e.g., an ensemble of discrete fractures from a surface that SCF-Net infers from many
+#            microseismic events. Adjacent triangles (segments in 2D) of a fault merge into clusters, the merge that
+#            least increases the misfit first, as long as the RMS angle between the fault and the plane of a cluster
+#            stays within --patch_angle (with the orientation of the fault from local plane fits over --smooth_surface
+#            samples, which ignore smaller roughness), its RMS distance from the plane within --patch_distance, and the
+#            planes of the two clusters agree within --patch_angle (hierarchical face clustering, Garland et al., 2001).
+#            Clusters smaller than --patch_size, or narrower than its square root, then merge into a neighbor within 1.5
+#            times the tolerances, and the boundaries move to the planes that fit them best (variational shape
+#            approximation, Cohen-Steiner et al., 2004). Clusters still smaller than --patch_size (isolated pieces, or
+#            parts too curved for the tolerances at that size) are dropped, and patches longer than --patch_length split
+#            into tiles. Every patch becomes its triangles projected on its plane (3D), or the straight segment that
+#            spans it (2D), with one dip, strike, and mean probability
 #
 # This is an independent implementation of the published methods. The original methods assume steep faults (they thin
 # along a horizontal direction and link cells one depth sample apart); here the thinning follows the fault normal and
@@ -41,6 +54,10 @@
 # (sin d, -cos d), for dip d; in 3D, the normal is (-cos d, sin d cos s, -sin d sin s), the dip vector
 # (sin d, cos d cos s, -cos d sin s), and the strike vector (0, sin s, cos s), for dip d and strike s, in degrees.
 #
+# The algorithm works in samples, and so do all its parameters. The outputs place sample x at o + d x along every axis
+# (--o1, --d1, ...; samples by default), and give the dip and strike of the faults in that frame, which differ from
+# those of SCF-Net (in samples) when d1, d2 and d3 differ.
+#
 # Usage (the inference must write the dip and strike wherever the probability may form cells, so run it with a
 # --fault_threshold at most --lower, e.g., 0):
 #
@@ -48,31 +65,47 @@
 #       --output=predict.image --image=image.bin
 #   python src/fault_surfaces.py --fsem=predict.image.fsem --fdip=predict.image.fdip --fstrike=predict.image.fstrike \
 #       --n1=128 --n2=256 --n3=256 --output=predict.image --image=image.bin
+#   python src/fault_surfaces.py --fsem=predict.meq.fsem --fdip=predict.meq.fdip --fstrike=predict.meq.fstrike \
+#       --n1=128 --n2=256 --n3=256 --d1=5 --d2=10 --d3=10 --o1=1500 --output=predict.meq --patches
 #
 # Outputs, with x1 as the fastest axis of the raw files:
 #
 #   <output>.faults         index of the fault at the nearest sample of every cell, 0 elsewhere (float32)
 #   <output>.faults.vtk     fault polylines (2D) or triangulated surfaces (3D) as legacy VTK polydata, with point
 #                           attributes fault (index), probability (SCF-Net), dip[, strike][, score (with --vote)], which
-#                           ParaView or pyvista display and color; points (X, Y, Z) = (x3, x2, -x1) in 3D and (0, x2,
-#                           -x1) in 2D, in samples, so that x1 points down and x1, x2, x3 form a right-handed frame (the
-#                           strike is the angle from x3 toward x2, counterclockwise from X when seen from above)
-#   <output>.faults.h5      with --h5: the faults in HDF5: nvertex, the coordinates x1, x2[, x3] of the vertices in
-#                           samples, their attributes (fault, probability, dip[, strike][, score]), and ntriangle and
+#                           ParaView or pyvista display and color; a point y = o + d x lies at (X, Y, Z) = (y3, y2, -y1)
+#                           in 3D and (0, y2, -y1) in 2D, so that x1 points down and x1, x2, x3 form a right-handed frame
+#                           (the strike is the angle from x3 toward x2, counterclockwise from X when seen from above)
+#   <output>.faults.h5      with --h5: the faults in HDF5: nvertex, the coordinates x1, x2[, x3] of the vertices (o + d
+#                           x), their attributes (fault, probability, dip[, strike][, score]), and ntriangle and
 #                           triangles (3D, ntriangle x 3) or nsegment and segments (2D, nsegment x 2), as 0-based
-#                           indices of the vertices
-#   <output>.events.vtk     with --events or --meq: the events as balls (legacy VTK polydata), with the attributes in
-#                           the further columns of --events (the first of which colors the balls) and probability, the
-#                           fault probability at the event; without --events, the events are the maxima of the
-#                           location image --meq (events closer than about two samples merge into one)
+#                           indices of the vertices; the sampling in the attributes o1, d1, o2, d2[, o3, d3]
+#   <output>.events.vtk     with --events or --meq: the events as balls (legacy VTK polydata) of radius --event_radius
+#                           samples (times the mean sampling interval), with the attributes in the further columns of
+#                           --events (the first of which colors the balls) and probability, the fault probability at
+#                           the event; without --events, the events are the maxima of the location image --meq (events
+#                           closer than about two samples merge into one)
 #   <output>.volume.vti     with --volume: the image, the seismicity location image, and the fault probability, dip[,
 #                           strike][, score] of the inference (in degrees), as a VTK image in the same frame
 #   <output>.faults.txt     cells of the faults with the same attributes, as a table
 #   <output>.faults.json    every fault: number of cells, mean probability, mean dip[ and strike], extent
 #   <output>.faults.vote    with --vote: voting score (float32)
 #   <output>.faults.png     with --image: the faults on the image (2D) or with image slices (3D), colored by --color
+#   <output>.patches.vtk    with --patches: the planar patches of the faults, each the triangles of a patch projected on
+#                           its plane (3D) or the straight segment that spans it (2D), with point attributes fault,
+#                           patch (index), probability (mean over the patch)[, score], dip[, strike] (of the plane of
+#                           the patch), and area (length in 2D)
+#   <output>.patches.txt    with --patches: every patch: fault, number of triangles (segments in 2D), area (length),
+#                           center x1, x2[, x3], dip[, strike], probability[, score], length along the strike and
+#                           height along the dip (3D), and the RMS angle and distance of the fault from the plane
+#   <output>.patches.h5     with --patches and --h5: the patches, as <output>.faults.h5
+#   <output>.patches.png    with --patches and --image: the patches, as <output>.faults.png
 #
 # References:
+#   Cohen-Steiner, D., P. Alliez, and M. Desbrun, 2004, Variational shape approximation: ACM Transactions on Graphics,
+#     23(3), 905-914.
+#   Garland, M., A. Willmott, and P. S. Heckbert, 2001, Hierarchical face clustering on polygonal surfaces: Proceedings
+#     of the 2001 Symposium on Interactive 3D Graphics, 49-58.
 #   Hale, D., 2013, Methods to compute fault images, extract fault surfaces, and estimate fault throws from 3D seismic
 #     images: Geophysics, 78(2), O33-O43.
 #   Wu, X., and S. Fomel, 2018, Automatic fault interpretation with optimal surface voting: Geophysics, 83(5), O67-O82.
@@ -612,25 +645,413 @@ def mesh_faults(x, fault, normal, onormal, fields, max_hole, close=1, max_angle=
     return np.concatenate(points), np.concatenate(tris), attrs
 
 
+class Sampling:
+    """
+    Positions o + d x of the samples x along every axis, which all outputs use, and the dip and strike of the faults in
+    the frame of these positions (with unequal intervals d, they differ from those in samples).
+    """
+
+    def __init__(self, o, d):
+        self.o, self.d = np.asarray(o, dtype=np.float64), np.asarray(d, dtype=np.float64)
+        assert np.all(self.d > 0.0), 'the sampling intervals must be positive'
+        self.isotropic = bool(np.all(self.d == self.d[0]))
+        self.samples = bool(np.all(self.d == 1.0) and not np.any(self.o))     # the positions are the samples
+        self.scale = float(np.prod(self.d)**(1.0 / len(self.d)))               # mean sampling interval
+
+    def position(self, x):
+        """Positions of points x (..., ndim) given in samples."""
+
+        return x if self.samples else self.o + self.d * x
+
+    def normal_angles(self, n):
+        """Dip (and strike in 3D), in degrees, of faults of normals n (..., ndim) given in samples."""
+
+        return angles(n if self.isotropic else n / self.d)
+
+    def angles(self, dip, strike=None):
+        """Dip (and strike in 3D) given in samples, in degrees, in the frame of the positions (blocks along x1)."""
+
+        if self.isotropic:
+            return dip, strike
+        out = (np.empty_like(dip), None if strike is None else np.empty_like(strike))
+        step = max(1, 1000000 // max(1, np.size(dip[0])))
+        for i in range(0, len(dip), step):
+            sl = slice(i, i + step)
+            for a, b in zip(out, self.normal_angles(frames(dip[sl], None if strike is None else strike[sl])[0])):
+                if a is not None:
+                    a[sl] = b
+        return out
+
+
+def plane_stats(A, S1, S2, M, s2max=1.0, q2max=1.0):
+    """
+    Planes of clusters of mesh units, from the sums over every cluster of unit_moments: size A, first and second moments
+    of position S1 and S2, and orientation tensor M. Returns the unit normal n (principal axis of M), the mean squared
+    sine s of the angle between the units and n, the mean squared distance q of the units from the plane of normal n
+    through their centroid, and the misfit A (s / s2max + q / q2max).
+    """
+
+    A = np.maximum(np.asarray(A, dtype=np.float64), 1.0e-12)
+    w, V = np.linalg.eigh(M)
+    n = V[..., :, -1]
+    s = np.clip(1.0 - w[..., -1] / A, 0.0, 1.0)
+    m = S1 / A[..., None]
+    q = np.maximum(np.einsum('...i,...ij,...j->...', n, S2 / A[..., None, None] - m[..., :, None] * m[..., None, :], n), 0.0)
+    return n, s, q, A * (s / s2max + q / q2max)
+
+
+def unit_moments(p, cells, normals=None):
+    """
+    Size (area of a triangle, length of a segment), first and second moments of position (integrals of x and x x^T),
+    and orientation tensor (the size times n n^T, for the unit normal n, or the mean of the normals of its points) of
+    the units of a mesh: the triangles (3D) or segments (2D) cells (ncell, ndim) of the points p (npoint, ndim), with
+    unit normals at the points (npoint, ndim) or None.
+    """
+
+    v = p[cells]
+    nd = p.shape[1]
+    if nd == 3:
+        c = 0.5 * np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    else:
+        c = np.stack([v[:, 1, 1] - v[:, 0, 1], v[:, 0, 0] - v[:, 1, 0]], -1)
+    size = np.linalg.norm(c, axis=-1)
+    s = v.sum(1)
+    S2 = (size / (nd * (nd + 1)))[:, None, None] * (np.einsum('kai,kaj->kij', v, v) + s[:, :, None] * s[:, None, :])
+    if normals is None:
+        n = c / np.maximum(size, 1.0e-300)[:, None]
+        M = size[:, None, None] * n[:, :, None] * n[:, None, :]
+    else:
+        M = (size / nd)[:, None, None] * np.einsum('kai,kaj->kij', normals[cells], normals[cells])
+    return size, size[:, None] * s / nd, S2, M
+
+
+def unit_pairs(cells, npoint):
+    """Pairs (npair, 2) of the units of a mesh that share an edge (triangles) or a point (segments)."""
+
+    k = cells.shape[1]
+    faces = np.concatenate([np.sort(np.delete(cells, i, axis=1), axis=1) for i in range(k)]).astype(np.int64)
+    key = faces[:, 0] if k == 2 else faces[:, 0] * npoint + faces[:, 1]
+    owner = np.tile(np.arange(len(cells)), k)
+    order = np.argsort(key, kind='stable')
+    key, owner = key[order], owner[order]
+    same = (key[1:] == key[:-1]) & (owner[1:] != owner[:-1])
+    return np.stack([owner[:-1][same], owner[1:][same]], -1)
+
+
+def planar_patches(size, S1, S2, M, pairs, max_angle, max_distance, min_size):
+    """
+    Planar patches of a mesh: hierarchical clustering of its units (unit_moments) over the adjacent pairs. Adjacent
+    clusters merge, the merge that least increases the total misfit (plane_stats) first, while the merged cluster keeps
+    an RMS angle within max_angle (degrees) and an RMS distance within max_distance, and the normals of the two clusters
+    differ by at most max_angle; then every cluster smaller than min_size (or, in 3D, narrower than its square root)
+    merges into the neighbor that least increases the misfit while the merged cluster keeps 1.5 times the tolerances, if
+    any. Returns the cluster of every unit, numbered from 0.
+    """
+
+    import heapq
+    nu = len(size)
+    A, S1, S2, M = size.astype(np.float64), S1.copy(), S2.copy(), M.copy()
+    s2max, q2max = np.sin(np.radians(max_angle))**2, max(max_distance, 1.0e-6)**2
+    n, _, _, err = plane_stats(A, S1, S2, M, s2max, q2max)
+    adj = [set() for _ in range(nu)]
+    for a, b in pairs.tolist():
+        adj[a].add(b)
+        adj[b].add(a)
+    parent, version = np.arange(nu), np.zeros(nu, dtype=np.int64)
+
+    def costs(a, b, constrained):
+        """
+        Increase of the misfit when clusters b merge with clusters a, and whether the merges keep the tolerances (and the
+        two normals agree), or else (small clusters) 1.5 times the tolerances.
+        """
+        _, us, uq, ue = plane_stats(A[a] + A[b], S1[a] + S1[b], S2[a] + S2[b], M[a] + M[b], s2max, q2max)
+        if constrained:
+            ok = (us <= s2max) & (uq <= q2max) & (1.0 - np.sum(n[a] * n[b], -1)**2 <= s2max)
+        else:
+            ok = (us <= np.sin(np.radians(min(1.5 * max_angle, 90.0)))**2) & (uq <= 2.25 * q2max)
+        return ue - err[a] - err[b], ok
+
+    def merge(a, b):
+        """Cluster b into cluster a."""
+        A[a] += A[b]
+        S1[a] += S1[b]
+        S2[a] += S2[b]
+        M[a] += M[b]
+        n[a], _, _, err[a] = plane_stats(A[a], S1[a], S2[a], M[a], s2max, q2max)
+        parent[b] = a
+        version[a] += 1
+        version[b] += 1
+        for c in adj[b]:
+            adj[c].discard(b)
+            if c != a:
+                adj[c].add(a)
+        adj[a] |= adj[b]
+        adj[a] -= {a, b}
+        adj[b] = set()
+
+    def neighbors(a):
+        return np.fromiter(adj[a], dtype=np.int64, count=len(adj[a]))
+
+    cost, ok = costs(pairs[:, 0], pairs[:, 1], True)
+    heap = [(c, a, b, 0, 0) for c, a, b in zip(cost[ok].tolist(), pairs[ok, 0].tolist(), pairs[ok, 1].tolist())]
+    heapq.heapify(heap)
+    while heap:
+        _, a, b, va, vb = heapq.heappop(heap)
+        if va != version[a] or vb != version[b]:
+            continue
+        if A[b] > A[a]:
+            a, b = b, a
+        merge(a, b)
+        if adj[a]:
+            nb = neighbors(a)
+            cost, ok = costs(a, nb, True)
+            for c, x in zip(cost[ok].tolist(), nb[ok].tolist()):
+                heapq.heappush(heap, (c, a, x, int(version[a]), int(version[x])))
+    # clusters smaller than min_size, or narrower than its square root in 3D (slivers), from the smallest, into the
+    # neighbor of least increase of the misfit that keeps 1.5 times the tolerances (none: the cluster stays)
+    def small(k):
+        if S1.shape[1] == 2:
+            return A[k] < min_size
+        a = np.maximum(A[k], 1.0e-12)
+        m = S1[k] / a[..., None]
+        width2 = 12.0 * np.linalg.eigvalsh(S2[k] / a[..., None, None] - m[..., :, None] * m[..., None, :])[..., 1]
+        return (A[k] < min_size) | (width2 < min_size)
+
+    alive = np.nonzero(parent == np.arange(nu))[0]
+    heap = [(A[k], k, int(version[k])) for k in alive[small(alive)].tolist()]
+    heapq.heapify(heap)
+    while heap:
+        _, k, vk = heapq.heappop(heap)
+        if vk != version[k] or not adj[k]:
+            continue
+        nb = neighbors(k)
+        cost, ok = costs(k, nb, False)
+        if not ok.any():
+            continue
+        a = int(nb[ok][np.argmin(cost[ok])])
+        merge(a, k)
+        if small(a):
+            heapq.heappush(heap, (A[a], a, int(version[a])))
+    root = parent
+    while not np.array_equal(parent[root], root):
+        root = parent[root]
+    return np.unique(root, return_inverse=True)[1].ravel()
+
+
+def connected_pieces(label, size, pairs, min_size, group=None):
+    """
+    Patches (label of every unit) split into connected pieces; every piece smaller than min_size, other than the largest
+    piece of its patch (a fragment), joins the largest adjacent piece (of the same group, if given). Returns the piece of
+    every unit, numbered from 0.
+    """
+
+    same = label[pairs[:, 0]] == label[pairs[:, 1]]
+    graph = sparse.coo_matrix((np.ones(int(same.sum())), (pairs[same, 0], pairs[same, 1])), shape=(len(label), len(label)))
+    piece = csgraph.connected_components(graph, directed=False)[1]
+    area = np.bincount(piece, weights=size)
+    rank = np.empty(len(area), dtype=np.int64)
+    rank[np.lexsort((np.arange(len(area)), area))] = np.arange(len(area))
+    # the largest piece of every patch is not a fragment
+    owner = np.zeros(len(area), dtype=np.int64)
+    owner[piece] = label
+    best = np.full(label.max() + 1, -1)
+    np.maximum.at(best, owner, rank)
+    fragment = rank != best[owner]
+    across = pairs[piece[pairs[:, 0]] != piece[pairs[:, 1]]]
+    if group is not None:
+        across = across[group[across[:, 0]] == group[across[:, 1]]]
+    target = np.arange(len(area))
+    for a, b in np.concatenate([across, across[:, ::-1]]).tolist():
+        pa, pb = piece[a], piece[b]
+        if fragment[pa] and area[pa] < min_size and rank[pb] > rank[target[pa]]:
+            target[pa] = pb
+    while not np.array_equal(target[target], target):
+        target = target[target]
+    return np.unique(target[piece], return_inverse=True)[1].ravel()
+
+
+def refine_patches(label, size, S1, S2, M, pairs, max_angle, max_distance, min_size, npass=5):
+    """
+    Boundaries of the patches along the geometry, as in variational shape approximation (Cohen-Steiner et al., 2004):
+    npass times, every unit at the boundary of its patch moves to the adjacent patch whose plane fits it with the least
+    misfit (plane_stats), and the planes are fitted again; then connected_pieces. Returns the patch of every unit.
+    """
+
+    s2max, q2max = np.sin(np.radians(max_angle))**2, max(max_distance, 1.0e-6)**2
+    both = np.concatenate([pairs, pairs[:, ::-1]])
+    for _ in range(npass):
+        npatch = int(label.max()) + 1
+        total = lambda w: (lambda out: (np.add.at(out, label, w), out)[1])(np.zeros((npatch,) + w.shape[1:]))
+        A = total(size)
+        n = plane_stats(A, total(S1), total(S2), total(M))[0]
+        m = total(S1) / np.maximum(A, 1.0e-12)[:, None]
+
+        def misfit(t, k):
+            nm = np.sum(n[k] * m[k], -1)
+            sin2 = size[t] - np.einsum('ki,kij,kj->k', n[k], M[t], n[k])
+            dist2 = np.einsum('ki,kij,kj->k', n[k], S2[t], n[k]) - 2.0 * np.sum(n[k] * S1[t], -1) * nm + size[t] * nm**2
+            return sin2 / s2max + dist2 / q2max
+
+        cand = both[label[both[:, 0]] != label[both[:, 1]]]
+        if len(cand) == 0:
+            break
+        t, k = cand[:, 0], label[cand[:, 1]]
+        gain = misfit(t, label[t]) - misfit(t, k)
+        order = np.lexsort((-gain, t))
+        best = order[np.r_[0, np.nonzero(np.diff(t[order]))[0] + 1]]
+        best = best[gain[best] > 1.0e-9]
+        if len(best) == 0:
+            break
+        label = label.copy()
+        label[t[best]] = k[best]
+    return connected_pieces(label, size, pairs, min_size)
+
+
+def split_patches(label, x, cells, size, pairs, max_length, min_size):
+    """
+    Patches longer than max_length split into tiles: every patch is bisected at the median of its units (by size) along
+    its principal axis in its plane, recursively, until the extent of every tile along every direction in its plane
+    (every 15 degrees; the line in 2D) is at most max_length; then connected_pieces within every patch. Returns the tile
+    of every unit, numbered from 0.
+    """
+
+    c = x[cells].mean(1)
+    tile = np.empty_like(label)
+    ntile = 0
+    for k in range(label.max() + 1):
+        stack = [np.nonzero(label == k)[0]]
+        while stack:
+            u = stack.pop()
+            w = np.maximum(size[u], 1.0e-12)
+            m = np.average(c[u], axis=0, weights=w)
+            axes = np.linalg.eigh(((c[u] - m).T * w) @ (c[u] - m))[1][:, 1:]
+            a = np.radians(np.arange(0.0, 180.0, 15.0))
+            directions = axes[:, -1:] * np.cos(a) + axes[:, :1] * np.sin(a) if axes.shape[1] == 2 else axes
+            tv = (x[cells[u]] - m) @ directions
+            if (tv.max((0, 1)) - tv.min((0, 1))).max() <= max_length or len(u) < 2:
+                tile[u] = ntile
+                ntile += 1
+                continue
+            t = (c[u] - m) @ axes[:, -1]
+            order = np.argsort(t, kind='stable')
+            half = min(max(int(np.searchsorted(np.cumsum(w[order]), 0.5 * w.sum())), 1), len(u) - 1)
+            stack += [u[order[:half]], u[order[half:]]]
+    return connected_pieces(tile, size, pairs, min_size, label)
+
+
+def patch_faults(x, cells, attrs, sampling, max_angle, max_distance, min_size, max_length=0.0, radius=4.0):
+    """
+    Planar patches of the faults (second-step approximation), from their mesh: the triangles (3D) or segments (2D) cells
+    of the points x (npoint, ndim) in samples, with point attributes attrs (fault, probability[, score]). The patches
+    are found in samples (planar_patches), with the orientation of the faults at every point from the plane that fits
+    the points of its fault within radius samples (local_planes), which ignores roughness on smaller scales; patches
+    longer than max_length (if positive) split into tiles (split_patches). Then, in the frame of the sampling, every
+    patch takes the plane through its centroid with its mean orientation, and becomes its triangles projected on that
+    plane (3D), or the straight segment that spans it (2D). Returns the points (in the frame of the sampling) and cells
+    of the patches, their point attributes (fault, patch, probability[, score], dip[, strike], area or length), and a
+    table of the patches (name: one value per patch).
+    """
+
+    nd = x.shape[1]
+    # orientation at every point from the points of its connected mesh (the meshes of a bending fault overlap)
+    edges = np.concatenate([cells[:, [0, j]] for j in range(1, nd)])
+    piece = csgraph.connected_components(sparse.coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])),
+                                                           shape=(len(x), len(x))), directed=False)[1]
+    normals = local_planes(x, piece, max(radius, 2.0))[1]
+    size, S1, S2, M = unit_moments(x, cells, normals)
+    pairs = unit_pairs(cells, len(x))
+    label = planar_patches(size, S1, S2, M, pairs, max_angle, max_distance, min_size)
+    label = refine_patches(label, size, S1, S2, M, pairs, max_angle, max_distance, min_size)
+    # patches still smaller than min_size are isolated pieces, or parts of a fault too curved for the tolerances at that
+    # size, and are dropped
+    keep = np.bincount(label, weights=size)[label] >= min_size
+    if not keep.all():
+        print('patches: %d pieces smaller than --patch_size (%.1f%% of the area; isolated, or too curved for the '
+              'tolerances at that size) dropped' % (len(np.unique(label[~keep])), 100.0 * size[~keep].sum() / size.sum()))
+    if max_length > 0:
+        label = split_patches(label, x, cells, size, pairs, max_length, min_size)
+    cells, label = cells[keep], np.unique(label[keep], return_inverse=True)[1].ravel()
+    npatch = int(label.max()) + 1
+
+    def total(w, at=label, op=np.add, init=0.0):
+        out = np.full((npatch,) + np.shape(w)[1:], init)
+        op.at(out, at, w)
+        return out
+
+    # the plane of every patch in the frame of the sampling, relative to its origin
+    y = sampling.d * x
+    normals = normals / sampling.d
+    size, S1, S2, M = unit_moments(y, cells, normals / np.linalg.norm(normals, axis=-1, keepdims=True))
+    A = total(size)
+    n, s, q, _ = plane_stats(A, total(S1), total(S2), total(M))
+    center = total(S1) / np.maximum(A, 1.0e-12)[:, None]
+    dip, strike = angles(n)
+    fault = np.zeros(npatch, dtype=int)
+    fault[label] = attrs['fault'][cells[:, 0]]
+    table = {'patch': np.zeros(npatch, dtype=int), 'fault': fault,
+             'ntriangle' if nd == 3 else 'nsegment': np.bincount(label, minlength=npatch)}
+    if nd == 3:
+        # the triangles of every patch, projected on its plane, with their own copies of the points
+        key = label[:, None] * len(x) + cells
+        uk, inv = np.unique(key, return_inverse=True)
+        kp, kv = uk // len(x), uk % len(x)
+        yv = y[kv] - np.sum((y[kv] - center[kp]) * n[kp], -1)[:, None] * n[kp]
+        pcells = inv.reshape(cells.shape)
+        table['area'] = total(unit_moments(yv, pcells)[0])
+        span = lambda e: (lambda t: total(t, kp, np.maximum, -np.inf) - total(t, kp, np.minimum, np.inf))(
+            np.sum((yv - center[kp]) * e[kp], -1))
+    else:
+        # the straight segment that spans every patch along its line
+        t = np.stack([-n[:, 1], n[:, 0]], -1)
+        tv = np.sum((y[cells] - center[label][:, None]) * t[label][:, None], -1)
+        lo, hi = total(tv.min(1), op=np.minimum, init=np.inf), total(tv.max(1), op=np.maximum, init=-np.inf)
+        yv = np.concatenate([center + lo[:, None] * t, center + hi[:, None] * t], 1).reshape(-1, 2)
+        kp = np.repeat(np.arange(npatch), 2)
+        pcells = [np.array([2 * k, 2 * k + 1]) for k in range(npatch)]
+        table['length'] = hi - lo
+    for i in range(nd):
+        table['x%d' % (i + 1)] = sampling.o[i] + center[:, i]
+    table['dip'] = dip
+    if nd == 3:
+        table['strike'] = strike
+    for k in ('probability', 'score'):
+        if k in attrs:
+            table[k] = total(size * attrs[k][cells].mean(1)) / np.maximum(A, 1.0e-12)
+    if nd == 3:
+        _, u, v = frames(dip, strike)
+        table['length'], table['height'] = span(v), span(u)
+    table['rms_angle'] = np.degrees(np.arcsin(np.sqrt(s)))
+    table['rms_distance'] = np.sqrt(q)
+    # numbered by fault, then by decreasing size
+    order = np.lexsort((-A, fault))
+    table['patch'][order] = np.arange(1, npatch + 1)
+    pattrs = {'fault': fault[kp], 'patch': table['patch'][kp]}
+    pattrs.update({k: table[k][kp] for k in ('probability', 'score', 'dip', 'strike', 'area', 'length') if k in table
+                   and not (nd == 3 and k == 'length')})
+    return sampling.o + yv, pcells, pattrs, {k: v[order] for k, v in table.items()}
+
+
 def display_frame(x):
     """
-    Display coordinates (X, Y, Z) of positions x (..., ndim) in samples: (x3, x2, -x1) in 3D and (0, x2, -x1) in 2D, so
-    that x1 points down and x1, x2, x3 form a right-handed frame.
+    Display coordinates (X, Y, Z) of positions x (..., ndim) in the frame of the sampling: (x3, x2, -x1) in 3D and
+    (0, x2, -x1) in 2D, so that x1 points down and x1, x2, x3 form a right-handed frame.
     """
 
     return np.concatenate([np.zeros(x.shape[:-1] + (3 - x.shape[-1],)), x[..., :0:-1], -x[..., :1]], -1)
 
 
-def display_grid(arrays):
+def display_grid(arrays, sampling):
     """
-    Arrays (name: array of shape (n1, n2[, n3])) as a pyvista ImageData in the frame of display_frame: the samples at
-    (X, Y, Z) = (x3, x2, -x1), or (0, x2, -x1) in 2D. VTK runs X fastest and Z upward, so the points are the arrays
-    reversed along x1, in C order.
+    Arrays (name: array of shape (n1, n2[, n3])) as a pyvista ImageData in the frame of display_frame: sample x at
+    (X, Y, Z) = (y3, y2, -y1), or (0, y2, -y1) in 2D, for the position y = o + d x. VTK runs X fastest and Z upward, so
+    the points are the arrays reversed along x1, in C order.
     """
 
     import pyvista as pv
     shape = next(iter(arrays.values())).shape
-    grid = pv.ImageData(dimensions=(1,) * (3 - len(shape)) + tuple(shape[::-1]), origin=(0.0, 0.0, -(shape[0] - 1.0)))
+    pad, o, d = 3 - len(shape), sampling.o, sampling.d
+    grid = pv.ImageData(dimensions=(1,) * pad + tuple(shape[::-1]), spacing=(1.0,) * pad + tuple(d[::-1]),
+                        origin=(0.0,) * pad + tuple(o[:0:-1]) + (-(o[0] + (shape[0] - 1) * d[0]),))
     for name, a in arrays.items():
         grid.point_data[name] = np.ascontiguousarray(a[::-1], dtype=np.float32).ravel()
     return grid
@@ -659,8 +1080,9 @@ def find_events(s, threshold=0.75):
 
 def write_events(filename, x, radius, point_data):
     """
-    Events at positions x (nevent, ndim) as balls of radius samples in the display frame, as legacy VTK polydata, with
-    the attributes point_data (one value per event), the first of which colors the balls by default.
+    Events at positions x (nevent, ndim) in the frame of the sampling as balls of the given radius in the display frame,
+    as legacy VTK polydata, with the attributes point_data (one value per event), the first of which colors the balls by
+    default.
     """
 
     import pyvista as pv
@@ -674,11 +1096,11 @@ def write_events(filename, x, radius, point_data):
     balls.save(filename)
 
 
-def write_vtk(filename, x, cells, point_data):
+def write_vtk(filename, x, cells, point_data, title='SCF-Net faults'):
     """
-    Fault polylines (2D) or triangulated surfaces (3D) as legacy VTK polydata: points in the display frame
-    (display_frame), polylines or triangles (cells: a list or an array of point indices), and point arrays (name: value
-    per point), which ParaView or pyvista display and color by attribute.
+    Fault polylines (2D) or triangulated surfaces (3D) as legacy VTK polydata: points at positions x in the frame of the
+    sampling, in the display frame (display_frame), polylines or triangles (cells: a list or an array of point indices),
+    and point arrays (name: value per point), which ParaView or pyvista display and color by attribute.
     """
 
     used = np.unique(np.concatenate([np.ravel(c) for c in cells]))
@@ -686,7 +1108,7 @@ def write_vtk(filename, x, cells, point_data):
     remap[used] = np.arange(len(used))
     pts = display_frame(x[used])
     with open(filename, 'w') as f:
-        f.write('# vtk DataFile Version 3.0\nSCF-Net faults\nASCII\nDATASET POLYDATA\nPOINTS %d float\n' % len(used))
+        f.write('# vtk DataFile Version 3.0\n%s\nASCII\nDATASET POLYDATA\nPOINTS %d float\n' % (title, len(used)))
         np.savetxt(f, pts, fmt='%.3f')
         if x.shape[1] == 3:
             tri = remap[np.asarray(cells)]
@@ -703,11 +1125,12 @@ def write_vtk(filename, x, cells, point_data):
             np.savetxt(f, val[used], fmt='%d' if integer else '%.4f')
 
 
-def write_h5(filename, x, cells, point_data):
+def write_h5(filename, x, cells, point_data, sampling, title='SCF-Net faults'):
     """
-    Faults in an HDF5 file: the number of vertices (nvertex), their coordinates x1, x2[, x3] in samples (float32), their
-    attributes (point_data, one array per name), and the connectivity of the triangles (3D, ntriangle x 3) or of the
-    segments of the polylines (2D, nsegment x 2), as 0-based indices of the vertices (int32).
+    Faults in an HDF5 file: the number of vertices (nvertex), their coordinates x1, x2[, x3] in the frame of the sampling
+    (o + d times the sample; float32), their attributes (point_data, one array per name), and the connectivity of the
+    triangles (3D, ntriangle x 3) or of the segments of the polylines (2D, nsegment x 2), as 0-based indices of the
+    vertices (int32); the sampling in the attributes o1, d1, o2, d2[, o3, d3].
     """
 
     import h5py
@@ -720,9 +1143,12 @@ def write_h5(filename, x, cells, point_data):
         name, conn = 'segment', np.concatenate([np.stack([remap[c[:-1]], remap[c[1:]]], -1) for c in cells])
     with h5py.File(filename, 'w') as f:
         # a fixed-length ASCII string, which every HDF5 reader reads (unlike h5py's default variable-length UTF-8)
-        f.attrs['description'] = np.bytes_('SCF-Net faults: vertices (coordinates x1 (depth), x2[, x3] in samples) with '
-                                           'attributes, and %ss as 0-based indices of the vertices' % name)
+        f.attrs['description'] = np.bytes_('%s: vertices (coordinates x1 (depth), x2[, x3] = o + d times the sample) with '
+                                           'attributes, and %ss as 0-based indices of the vertices' % (title, name))
         f.attrs['index_base'] = 0
+        for i in range(x.shape[1]):
+            f.attrs['o%d' % (i + 1)] = sampling.o[i]
+            f.attrs['d%d' % (i + 1)] = sampling.d[i]
         f['nvertex'] = np.int64(len(used))
         for i in range(x.shape[1]):
             f['x%d' % (i + 1)] = x[used, i].astype(np.float32)
@@ -748,8 +1174,8 @@ def color_scale(name, values):
     return 'jet', lim
 
 
-def figure_2d(filename, image, x, paths, attribute, values):
-    """Fault polylines on the image, colored by an attribute."""
+def figure_2d(filename, image, lines, values, attribute, sampling, title):
+    """Polylines (positions (x1, x2) in the frame of the sampling) on the image, colored by an attribute (per point)."""
 
     import matplotlib
     matplotlib.use('Agg')
@@ -757,35 +1183,38 @@ def figure_2d(filename, image, x, paths, attribute, values):
     from matplotlib.collections import LineCollection
     plt.rcParams.update({'font.family': 'sans-serif', 'font.sans-serif': ['Arial'], 'font.size': 11})
     n1, n2 = image.shape
+    (o1, o2), (d1, d2) = sampling.o, sampling.d
+    extent = (o2 - 0.5 * d2, o2 + (n2 - 0.5) * d2, o1 + (n1 - 0.5) * d1, o1 - 0.5 * d1)
     fig, ax = plt.subplots(figsize=(min(12.0, 4.0 * n2 / n1 + 1.5), 4.0))
     v = 2.5 * np.sqrt(np.mean(image**2))
-    ax.imshow(image, cmap='gray', vmin=-v, vmax=v, extent=(-0.5, n2 - 0.5, n1 - 0.5, -0.5), aspect='auto')
-    cmap, lim = color_scale(attribute, values)
-    segs = [np.column_stack([x[p[:-1], 1], x[p[:-1], 0], x[p[1:], 1], x[p[1:], 0]]).reshape(-1, 2, 2) for _, p in paths]
-    vals = [0.5 * (values[p[:-1]] + values[p[1:]]) for _, p in paths]
+    ax.imshow(image, cmap='gray', vmin=-v, vmax=v, extent=extent, aspect='auto')
+    segs = [np.stack([line[:-1, ::-1], line[1:, ::-1]], 1) for line in lines if len(line) > 1]
+    vals = [0.5 * (val[:-1] + val[1:]) for line, val in zip(lines, values) if len(line) > 1]
     if segs:
+        cmap, lim = color_scale(attribute, np.concatenate(values))
         lc = LineCollection(np.concatenate(segs), cmap=cmap, linewidths=1.8)
         lc.set_array(np.concatenate(vals))
         lc.set_clim(*lim)
         ax.add_collection(lc)
         if attribute != 'fault':
             fig.colorbar(lc, ax=ax, pad=0.01, fraction=0.03).set_label(LABELS[attribute])
-    ax.set_xlim(-0.5, n2 - 0.5)
-    ax.set_ylim(n1 - 0.5, -0.5)
-    ax.set_xlabel('X2 (Samples)')
-    ax.set_ylabel('X1 (Samples)')
-    ax.set_title('%d Faults' % len({fid for fid, _ in paths}))
+    ax.set_xlim(extent[0], extent[1])
+    ax.set_ylim(extent[2], extent[3])
+    unit = ' (Samples)' if sampling.samples else ''
+    ax.set_xlabel('X2' + unit)
+    ax.set_ylabel('X1' + unit)
+    ax.set_title(title)
     plt.tight_layout(pad=0.2)
     plt.savefig(filename, dpi=200)
     plt.close(fig)
 
 
-def figure_3d(filename, image, vtkfile, attribute):
+def figure_3d(filename, image, vtkfile, attribute, sampling):
     """Fault surfaces with three image slices (pyvista, off screen), colored by an attribute."""
 
     import pyvista as pv
     n1, n2, n3 = image.shape
-    grid = display_grid({'image': image})
+    grid = display_grid({'image': image}, sampling)
     v = 2.5 * np.sqrt(np.mean(image**2))
     pl = pv.Plotter(off_screen=True, window_size=(1400, 1100))
     pl.set_background('white')
@@ -800,7 +1229,9 @@ def figure_3d(filename, image, vtkfile, attribute):
                     scalar_bar_args={'title': LABELS[attribute], 'color': 'black', 'font_family': 'arial', 'n_labels': 5,
                                      'fmt': '%.0f' if attribute in ('dip', 'strike') else '%.1f'})
     # the camera above the corner at the largest x2 and x3
-    pl.camera_position = [(2.4 * n3, 2.4 * n2, 1.6 * n1), (0.5 * n3, 0.5 * n2, -0.5 * n1), (0.0, 0.0, 1.0)]
+    (o1, o2, o3), (l1, l2, l3) = sampling.o, sampling.d * np.array([n1, n2, n3])
+    focal = np.array([o3 + 0.5 * l3, o2 + 0.5 * l2, -(o1 + 0.5 * l1)])
+    pl.camera_position = [tuple(focal + np.array([1.9 * l3, 1.9 * l2, 2.1 * l1])), tuple(focal), (0.0, 0.0, 1.0)]
     pl.screenshot(filename)
     pl.close()
 
@@ -814,6 +1245,13 @@ def main():
     parser.add_argument('--n1', type=int, required=True, help='number of samples along x1')
     parser.add_argument('--n2', type=int, required=True, help='number of samples along x2')
     parser.add_argument('--n3', type=int, default=0, help='number of samples along x3 (3D)')
+    parser.add_argument('--o1', type=float, default=0.0,
+                        help='position of the first sample along x1; the outputs place sample x at o + d x along every axis')
+    parser.add_argument('--o2', type=float, default=0.0, help='position of the first sample along x2')
+    parser.add_argument('--o3', type=float, default=0.0, help='position of the first sample along x3 (3D)')
+    parser.add_argument('--d1', type=float, default=1.0, help='sampling interval along x1')
+    parser.add_argument('--d2', type=float, default=1.0, help='sampling interval along x2')
+    parser.add_argument('--d3', type=float, default=1.0, help='sampling interval along x3 (3D)')
     parser.add_argument('--output', type=str, required=True, help='prefix of the outputs')
     parser.add_argument('--vote', action='store_true', help='optimal surface voting before the cells (for a noisy fault probability)')
     parser.add_argument('--seed_min', type=float, default=0.3, help='voting: smallest smoothed probability of a seed')
@@ -855,12 +1293,28 @@ def main():
                         help='also write the fault probability (and the image) as a VTK image in the frame of the faults')
     parser.add_argument('--color', type=str, default='fault', choices=['fault', 'probability', 'score', 'dip', 'strike'],
                         help='attribute that colors the faults in the figure')
+    parser.add_argument('--patches', action='store_true',
+                        help='also split the faults into planar patches with constant attributes (second-step '
+                        'approximation): <output>.patches.vtk, .txt[, .h5][, .png]')
+    parser.add_argument('--patch_angle', type=float, default=10.0,
+                        help='patches: largest RMS angle between a fault and the plane of its patch, and between the '
+                        'planes of two patches that merge, degrees')
+    parser.add_argument('--patch_distance', type=float, default=1.0,
+                        help='patches: largest RMS distance of a fault from the plane of its patch, samples')
+    parser.add_argument('--patch_size', type=float, default=None,
+                        help='patches: smallest patch, in square samples (samples in 2D); smaller patches merge into a '
+                        'neighbor, as do patches narrower than its square root in 3D (default 100 in 3D, 10 in 2D)')
+    parser.add_argument('--patch_length', type=float, default=0.0,
+                        help='patches: largest extent of a patch along any direction in its plane, samples; longer '
+                        'patches split into tiles, for an ensemble of smaller fractures (0: no limit)')
     opts = parser.parse_args()
     assert opts.color != 'strike' or opts.n3 > 0, 'the strike is only available in 3D'
     assert opts.color != 'score' or opts.vote, 'the voting score is only available with --vote'
 
     shape = (opts.n1, opts.n2, opts.n3) if opts.n3 > 0 else (opts.n1, opts.n2)
     nd = len(shape)
+    sampling = Sampling([opts.o1, opts.o2, opts.o3][:nd], [opts.d1, opts.d2, opts.d3][:nd])
+    patch_size = opts.patch_size if opts.patch_size is not None else (10.0 if nd == 2 else 100.0)
     rd = lambda f: np.fromfile(f, dtype=np.float32).reshape(shape[::-1]).T.astype(np.float64)
     p = np.clip(rd(opts.fsem), 0.0, 1.0)
     dip = rd(opts.fdip) * 180.0
@@ -896,18 +1350,20 @@ def main():
     print('%d cells, %d linked, %d faults' % (len(x), int(np.sum(np.any(links >= 0, axis=1))), nf))
     x = smooth_surfaces(x, fault, opts.smooth_surface)
 
-    # outputs: attributes of every cell
-    attrs = {'fault': fault, 'probability': sample(p, x), 'dip': cdip}
+    # outputs: attributes of every cell, with the positions and angles in the frame of the sampling
+    odip, ostrike = sampling.angles(cdip, cstrike)
+    attrs = {'fault': fault, 'probability': sample(p, x), 'dip': odip}
     if opts.vote:
         attrs['score'] = value
     if nd == 3:
-        attrs['strike'] = cstrike
+        attrs['strike'] = ostrike
     names = [k for k in attrs if k != 'fault']
     keep = fault > 0
     label = np.zeros(shape, dtype=np.float32)
     label[tuple(np.clip(np.round(x[keep]).astype(int), 0, np.array(shape) - 1).T)] = fault[keep]
     label.T.tofile(opts.output + '.faults')
-    np.savetxt(opts.output + '.faults.txt', np.column_stack([fault[keep], x[keep]] + [attrs[k][keep] for k in names]),
+    y = sampling.position(x)
+    np.savetxt(opts.output + '.faults.txt', np.column_stack([fault[keep], y[keep]] + [attrs[k][keep] for k in names]),
                fmt=['%d'] + ['%.3f'] * nd + ['%.4f'] * len(names),
                header='fault ' + ' '.join('x%d' % (i + 1) for i in range(nd)) + ' ' + ' '.join(names))
     summary = []
@@ -915,24 +1371,29 @@ def main():
     for fid in range(1, nf + 1):
         c = np.nonzero(fault == fid)[0]
         m = np.sum(np.sign(np.sum(n[c] * n[c[0]], -1))[:, None] * n[c], 0)
-        fdip, fstrike = angles(m / np.linalg.norm(m))
+        fdip, fstrike = sampling.normal_angles(m / np.linalg.norm(m))
         item = {'fault': fid, 'cells': int(len(c)), 'probability': round(float(attrs['probability'][c].mean()), 3),
                 'dip': round(float(fdip), 1)}
         if opts.vote:
             item['score'] = round(float(value[c].mean()), 3)
         if nd == 3:
             item['strike'] = round(float(fstrike), 1)
-        item.update({'min': [round(float(t), 1) for t in x[c].min(0)], 'max': [round(float(t), 1) for t in x[c].max(0)]})
+        item.update({'min': [round(float(t), 1) for t in y[c].min(0)], 'max': [round(float(t), 1) for t in y[c].max(0)]})
         summary.append(item)
     with open(opts.output + '.faults.json', 'w') as f:
         json.dump(summary, f, indent=1)
+    patches = None
     if nd == 2:
         paths = chains(links, fault)
         cells = [path for _, path in paths]
         if len(cells) > 0:
-            write_vtk(opts.output + '.faults.vtk', x, cells, attrs)
+            write_vtk(opts.output + '.faults.vtk', y, cells, attrs)
             if opts.h5:
-                write_h5(opts.output + '.faults.h5', x, cells, attrs)
+                write_h5(opts.output + '.faults.h5', y, cells, attrs, sampling)
+            if opts.patches:
+                segments = np.concatenate([np.stack([c[:-1], c[1:]], -1) for c in cells])
+                patches = patch_faults(x, segments, attrs, sampling, opts.patch_angle, opts.patch_distance, patch_size,
+                                       opts.patch_length, opts.smooth_surface)
     else:
         keep = np.nonzero(fault > 0)[0]
         geo = np.zeros_like(x)
@@ -944,11 +1405,23 @@ def main():
         pts = np.clip(pts, 0.0, np.array(shape) - 1.0)
         print('%d triangles' % len(cells))
         if len(cells) > 0:
-            mdip, mstrike = angles(mattrs.pop('normal'))
+            mdip, mstrike = sampling.normal_angles(mattrs.pop('normal'))
             mattrs.update(dip=mdip, strike=mstrike)
-            write_vtk(opts.output + '.faults.vtk', pts, cells, {k: mattrs[k] for k in attrs})
+            write_vtk(opts.output + '.faults.vtk', sampling.position(pts), cells, {k: mattrs[k] for k in attrs})
             if opts.h5:
-                write_h5(opts.output + '.faults.h5', pts, cells, {k: mattrs[k] for k in attrs})
+                write_h5(opts.output + '.faults.h5', sampling.position(pts), cells, {k: mattrs[k] for k in attrs}, sampling)
+            if opts.patches:
+                patches = patch_faults(pts, cells, mattrs, sampling, opts.patch_angle, opts.patch_distance, patch_size,
+                                       opts.patch_length, opts.smooth_surface)
+    if patches is not None:
+        ppts, pcells, pattrs, table = patches
+        write_vtk(opts.output + '.patches.vtk', ppts, pcells, pattrs, 'SCF-Net fault patches')
+        if opts.h5:
+            write_h5(opts.output + '.patches.h5', ppts, pcells, pattrs, sampling, 'SCF-Net fault patches')
+        np.savetxt(opts.output + '.patches.txt', np.column_stack(list(table.values())), header=' '.join(table),
+                   fmt=['%d' if np.issubdtype(v.dtype, np.integer) else '%.4f' for v in table.values()])
+        print('%d patches, RMS angle within a patch: median %.1f, largest %.1f degrees' % (
+            len(table['patch']), np.median(table['rms_angle']), table['rms_angle'].max()))
     image = rd(opts.image) if opts.image else None
     # seismicity: the given event locations (and their location image, without --meq), or the maxima of --meq
     seismicity = rd(opts.meq) if opts.meq else None
@@ -963,23 +1436,32 @@ def main():
         events = find_events(seismicity)
     if events is not None and len(events) > 0:
         # the first attribute of the file (e.g., its fourth column in 3D) colors the balls; then the fault probability
-        write_events(opts.output + '.events.vtk', events, opts.event_radius, {**eattrs, 'probability': sample(p, events)})
+        write_events(opts.output + '.events.vtk', sampling.position(events), opts.event_radius * sampling.scale,
+                     {**eattrs, 'probability': sample(p, events)})
         print('%d events' % len(events))
     if opts.volume:
         arrays = {} if image is None else {'image': image}
         if seismicity is not None:
             arrays['seismicity'] = seismicity
-        arrays.update(probability=p, dip=dip)
+        vdip, vstrike = sampling.angles(dip, strike)
+        arrays.update(probability=p, dip=vdip)
         if nd == 3:
-            arrays['strike'] = strike
+            arrays['strike'] = vstrike
         if opts.vote:
             arrays['score'] = score
-        display_grid(arrays).save(opts.output + '.volume.vti')
+        display_grid(arrays, sampling).save(opts.output + '.volume.vti')
     if image is not None:
         if nd == 2:
-            figure_2d(opts.output + '.faults.png', image, x, paths, opts.color, attrs[opts.color])
+            figure_2d(opts.output + '.faults.png', image, [y[c] for c in cells], [attrs[opts.color][c] for c in cells],
+                      opts.color, sampling, '%d Faults' % len({fid for fid, _ in paths}))
+            if patches is not None:
+                pp = range(len(table['patch']))
+                figure_2d(opts.output + '.patches.png', image, [ppts[2 * k:2 * k + 2] for k in pp],
+                          [pattrs[opts.color][2 * k:2 * k + 2] for k in pp], opts.color, sampling, '%d Patches' % len(pp))
         elif len(cells) > 0:
-            figure_3d(opts.output + '.faults.png', image, opts.output + '.faults.vtk', opts.color)
+            figure_3d(opts.output + '.faults.png', image, opts.output + '.faults.vtk', opts.color, sampling)
+            if patches is not None:
+                figure_3d(opts.output + '.patches.png', image, opts.output + '.patches.vtk', opts.color, sampling)
 
 
 if __name__ == '__main__':
