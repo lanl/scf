@@ -70,6 +70,10 @@ parser.add_argument('--relief', type=float, nargs=2, default=[2.0, 30.0], help='
 parser.add_argument('--noise', type=float, nargs=2, default=[0.0, 0.6],
                     help='range of the level of the migration noise and of the random noise convolved with the point spread '
                     'function: the RMS of the noise relative to that of the image')
+parser.add_argument('--migration_gain', type=float, nargs=2, default=[0.0, 3.0],
+                    help='range of the growth of the migration noise with depth (RGM noise_migration_gain): the '
+                    'noise level at depth z is proportional to 0.15 + (z/Z)^gain, where Z is the image depth; 0 gives '
+                    'the same level at all depths')
 parser.add_argument('--speckle', type=float, nargs=2, default=[0.0, 1.0],
                     help='range of the level of the speckle (random noise added to the image, as Kirchhoff migration noise), '
                     'which lies mostly outside the band of the image: the RMS of the speckle relative to that of the image')
@@ -132,6 +136,12 @@ def salt_rng(i, attempt):
     """Random stream of the salt bodies of model i, so that the models without salt do not depend on them."""
 
     return np.random.default_rng([opts.seed, i, 3] if attempt == 0 else [opts.seed, i, 3, attempt])
+
+
+def migration_rng(i, attempt):
+    """Random stream of the migration noise of model i, so that the models with other noise do not depend on it."""
+
+    return np.random.default_rng([opts.seed, i, 4] if attempt == 0 else [opts.seed, i, 4, attempt])
 
 
 def generate(i, attempt=0):
@@ -369,8 +379,14 @@ def generate(i, attempt=0):
     # noise level: the RMS of the noise relative to that of the image, drawn as a fraction of the range of the noise type
     level = rng.random()
     if rng.random() < 0.4:
+        # migration noise of RGM: random noise in zero-offset data after a fast Stolt migration, which consists of arcs
+        # that cross the reflectors; its growth with depth comes from its own random stream (RGM draws its other
+        # properties from the seed of the model)
         noise = 'migration'
         noise_level = opts.noise[0] + level * (opts.noise[1] - opts.noise[0])
+        gain = migration_rng(i, attempt).uniform(opts.migration_gain[0], opts.migration_gain[1])
+        p.noise_migration_gain = gain
+        meta['migration_gain'] = gain
     else:
         noise = ['normal', 'uniform'][int(rng.integers(0, 2))]
         # random noise, mostly convolved with the point spread function, so that it has the frequencies and wavenumbers of the
