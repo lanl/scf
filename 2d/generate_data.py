@@ -10,11 +10,17 @@
 #   target_*/<i>_params.json    parameters of the model, the image and the seismicity
 #
 # Every model draws a zoom factor s log-uniformly from --zoom: the wavelength, the layer thickness, the fault
-# displacement, the lateral smoothness of reflectors, and the location errors of the seismicity are s times their values
-# at s = 1, and the number of faults is 1/s times, while the fault labels and the speckle keep their width, so that the
-# network does not depend on the sampling of the image. Along the faults, the seismicity is patchy and clustered, with
-# inactive faults, location errors and background events, and in some models it is confined to a region, sparse, or in
-# chains along the faults (simulate_seismicity).
+# displacement, the lateral smoothness of reflectors (except the light smoothing of Perlin reflectors), and the location
+# errors of the seismicity are s times their values at s = 1, and the number of faults is 1/s times, while the fault
+# labels and the speckle keep their width, so that the network does not depend on the sampling of the image. Along the
+# faults, the seismicity is patchy and clustered, with inactive faults, location errors and background events, and in
+# some models it is confined to a region, sparse, or in chains along the faults (simulate_seismicity).
+#
+# Fault families, by shares (--p_none, --p_regular, --p_thrust, --p_flower; the rest has random faults): no faults,
+# quasi-regular fault sets, thrust structures, flower-like branched fault systems, or random faults. The thrusts are
+# mostly low-angle faults (ramps of 15 to 40 degrees, and flats); the other faults dip 35 to 90 degrees at the top of
+# the model and are planar or, in a share of the models (--p_listric), flatten with depth (listric faults, --delta_dip).
+# High-dip-dominant data: --p_thrust=0; thrust-dominant data: --p_regular=0 --p_flower=0 --p_thrust=0.95.
 #
 # Parallel generation: with MPI (mpi4py), e.g., mpirun -np 64 python generate_data.py --mpi ..., every process
 # generates every 64th model; without MPI, processes can generate ranges of models (--ibeg, --iend). Every model
@@ -53,6 +59,12 @@ parser.add_argument('--thick', type=float, nargs=2, default=[0.7, 1.5],
 parser.add_argument('--nf', type=int, nargs=2, default=[1, 12], help='range of the number of faults at zoom 1')
 parser.add_argument('--disp_min', type=float, nargs=2, default=[1.0, 3.0], help='range of the smallest fault displacement at zoom 1, samples')
 parser.add_argument('--disp_max', type=float, nargs=2, default=[8.0, 30.0], help='range of the largest fault displacement at zoom 1, samples')
+parser.add_argument('--delta_dip', type=float, nargs=2, default=[10.0, 40.0],
+                    help='range of the largest dip decrease of the listric faults of a model from the top to the '
+                    'bottom of the model (degrees); each fault decreases by one half to all of it')
+parser.add_argument('--p_listric', type=float, default=0.5,
+                    help='share of the models with listric faults (--delta_dip), from their own random stream; the '
+                    'faults of the other models are planar')
 parser.add_argument('--relief', type=float, nargs=2, default=[4.0, 60.0], help='range of the reflector relief at zoom 1, samples, log-uniform')
 parser.add_argument('--slope', type=float, nargs=2, default=[1.0, 50.0], help='range of the reflector rise across the model, samples, log-uniform')
 parser.add_argument('--noise', type=float, nargs=2, default=[0.0, 0.6],
@@ -71,14 +83,31 @@ parser.add_argument('--p_conv_noise', type=float, default=0.8,
                     'to the image')
 parser.add_argument('--fwidth', type=float, default=2.0, help='width of the fault labels, samples')
 parser.add_argument('--p_none', type=float, default=0.05, help='probability of a model without faults')
-parser.add_argument('--p_regular', type=float, default=0.35,
-                    help='probability of quasi-regular (quasi-parallel) fault sets; the remaining models have random faults')
+parser.add_argument('--p_regular', type=float, default=0.35, help='probability of quasi-regular (quasi-parallel) fault sets')
 parser.add_argument('--p_thrust', type=float, default=0.25,
-                    help='probability of thrust structures (propagation, bend, imbricate, duplex or pop-up)')
+                    help='probability of thrust structures (propagation, bend, imbricate, stacked or spread duplex, or pop-up)')
+parser.add_argument('--p_flower', type=float, default=0.1,
+                    help='probability of flower-like branched fault systems; the remaining models have random faults')
 parser.add_argument('--p_high_relief', type=float, default=0.5,
                     help='share of the models without thrusts that have a high reflector relief (--high_relief)')
 parser.add_argument('--high_relief', type=float, nargs=2, default=[0.6, 1.0],
                     help='range of the high reflector relief, as a fraction of n1')
+parser.add_argument('--p_high_lwh', type=float, default=0.2,
+                    help='share of the models whose layers swell and pinch, with a strong lateral variation of the layer '
+                    'thickness (--high_lwh), from their own random stream')
+parser.add_argument('--high_lwh', type=float, nargs=2, default=[0.3, 0.5],
+                    help='range of the strong lateral variation of the layer thickness (RGM lwh, relative to the thickness); '
+                    'the other models draw lwh from 0 to 0.1')
+parser.add_argument('--high_lwh_smooth', type=float, default=2.0,
+                    help='lateral smoothing length of the strong thickness variations (--high_lwh), in mean layer '
+                    'thicknesses (RGM secondary_refl_smooth, at least its default of 10 samples), so that the layers '
+                    'swell with gentle flanks at any zoom instead of steps that look like faults')
+parser.add_argument('--perlin_smooth', type=float, nargs=2, default=[2.0, 4.0],
+                    help='range of the smoothing length of Perlin reflectors, samples (at any zoom)')
+parser.add_argument('--max_steep', type=float, default=0.15,
+                    help='largest share of the layers next to the faults (4 to 16 samples away) that dip more than 30 '
+                    'degrees in a model with dip-dependent imaging and without a high relief, since dip-dependent imaging '
+                    'leaves steep layers and the faults in them blank; a model with more uses dip-independent imaging')
 parser.add_argument('--p_unconf', type=float, default=0.2, help='probability of unconformities')
 parser.add_argument('--p_salt', type=float, default=0.25,
                     help='share of the models with salt bodies (without layers or faults), from their own random stream')
@@ -89,6 +118,8 @@ parser.add_argument('--preset', type=str, default='general', choices=['general',
                     help='general: the random models above; opunake: models that mimic the Opunake image and its '
                     'seismicity, for fine tuning (use --n2=1024)')
 opts = parser.parse_args()
+if opts.p_none + opts.p_regular + opts.p_thrust + opts.p_flower > 1.0 + 1.0e-6:
+    raise SystemExit('the shares --p_none, --p_regular, --p_thrust and --p_flower add up to more than 1')
 
 UNCONF_SHAPES = ['meander_channel', 'meander_canyon', 'drainage_channel', 'drainage_canyon']
 
@@ -126,6 +157,69 @@ def migration_rng(i, attempt):
     return np.random.default_rng([opts.seed, i, 4] if attempt == 0 else [opts.seed, i, 4, attempt])
 
 
+def structure_rng(i, attempt):
+    """Random stream of the flower-like branched fault systems and of the spread duplexes of model i, so that the other
+    models do not depend on them, and a flower model keeps the other properties of the random-fault model it replaces."""
+
+    return np.random.default_rng([opts.seed, i, 5] if attempt == 0 else [opts.seed, i, 5, attempt])
+
+
+def layer_rng(i, attempt):
+    """Random stream of the strong lateral thickness variations (--p_high_lwh) and of the smoothing of Perlin reflectors
+    of model i, so that the other properties of the model do not depend on them."""
+
+    return np.random.default_rng([opts.seed, i, 6] if attempt == 0 else [opts.seed, i, 6, attempt])
+
+
+def imaging_rng(i, attempt):
+    """Random stream of the speckle smoothing of model i when steep layers switch it to dip-independent imaging, so that
+    the other properties of the model do not depend on it."""
+
+    return np.random.default_rng([opts.seed, i, 7] if attempt == 0 else [opts.seed, i, 7, attempt])
+
+
+def fault_rng(i, attempt):
+    """Random stream of the choice between listric and planar faults of model i (--p_listric), so that the other
+    properties of the model do not depend on it."""
+
+    return np.random.default_rng([opts.seed, i, 8] if attempt == 0 else [opts.seed, i, 8, attempt])
+
+
+def steep_share(p):
+    """Share of the layers 4 to 16 samples from the faults of RGM model p that dip more than 30 degrees, from the
+    gradient of the smoothed relative geologic time (RGT), away from salt bodies (where the RGT is zero); 0 without
+    faults."""
+
+    try:
+        fault = np.array(p.fault)
+    except AttributeError:
+        return 0.0
+    if not np.any(fault > 0):
+        return 0.0
+    dist = ndimage.distance_transform_edt(fault == 0)
+    near = (dist > 3.0) & (dist <= 16.0)
+    try:
+        near &= ~ndimage.binary_dilation(np.array(p.salt) > 0, iterations=5)
+    except AttributeError:
+        pass
+    if not np.any(near):
+        return 0.0
+    g = np.gradient(ndimage.gaussian_filter(np.array(p.rgt, dtype=np.float64), 2.0))
+    dip = np.degrees(np.arctan2(np.sqrt(sum(c**2 for c in g[1:])), np.abs(g[0])))
+    return float(np.mean(dip[near] > 30.0))
+
+
+def random_noise(p, level, conv_noise, ns):
+    """Set the random noise (other than migration noise) of RGM model p, convolved with the point spread function or
+    added to the image as speckle smoothed by ns, and return its level: the fraction level of the range of the noise type
+    (--noise or --speckle)."""
+
+    noise_range = opts.noise if conv_noise else opts.speckle
+    p.noise_smooth = ns
+    p.yn_conv_noise = conv_noise
+    return noise_range[0] + level * (noise_range[1] - noise_range[0])
+
+
 def generate(i, attempt=0):
     """Model i: image, labels, seismicity and a description of the model (None for a non-finite image)."""
 
@@ -148,15 +242,30 @@ def generate(i, attempt=0):
     # Layers, with a thickness that varies independently of the wavelength
     nl = max(5, int(round(n1 / (period * loguniform(rng, opts.thick)))))
     p.nl = nl
-    # layer thickness varying from layer to layer (lwv), and laterally (lwh, at most about +-20%: larger lateral variations
-    # make layers swell and pinch unlike most sedimentary layers)
+    # layer thickness varying from layer to layer (lwv), and laterally (lwh): mostly at most about +-20%, as in most
+    # sedimentary layers; in a share of the models (--p_high_lwh), layers that swell and pinch (--high_lwh)
     lwv, lwh = rng.uniform(0.0, 0.4), rng.uniform(0.0, 0.1)
+    # the strong lateral variations and the smoothing of Perlin reflectors come from their own random stream
+    lrng = layer_rng(i, attempt)
+    high_lwh = bool(lrng.random() < opts.p_high_lwh)
+    lwh_high = lrng.uniform(opts.high_lwh[0], opts.high_lwh[1])
+    perlin_smooth = [float(v) for v in lrng.uniform(opts.perlin_smooth[0], opts.perlin_smooth[1], size=2)]
+    if high_lwh:
+        lwh = lwh_high
+        meta['high_lwh'] = True
+        # RGM moves every layer interface by up to 2 lwh times the layer thickness, smoothed laterally over
+        # secondary_refl_smooth samples (10 by default); with that fixed smoothing, thick layers swell over a few samples
+        # into steep flanks that bend neighboring layers together and look like faults without labels, so that the
+        # smoothing scales with the mean layer thickness (--high_lwh_smooth)
+        meta['lwh_smooth'] = max(10.0, opts.high_lwh_smooth * n1 / nl)
+        p.secondary_refl_smooth = meta['lwh_smooth']
     p.lwv = lwv
     p.lwh = lwh
     meta.update(lwv=lwv, lwh=lwh)
     p.fwidth = opts.fwidth
 
-    # Faults: none, quasi-regular sets, thrust structures with a few normal faults, or random faults
+    # Faults: none, quasi-regular sets, thrust structures or flower-like branched fault systems with a few younger faults,
+    # or random faults
     r = rng.random()
     if r < opts.p_none:
         family = 'none'
@@ -164,6 +273,8 @@ def generate(i, attempt=0):
         family = 'regular'
     elif r < opts.p_none + opts.p_regular + opts.p_thrust:
         family = 'thrust'
+    elif r < opts.p_none + opts.p_regular + opts.p_thrust + opts.p_flower:
+        family = 'flower'
     else:
         family = 'normal'
 
@@ -200,8 +311,9 @@ def generate(i, attempt=0):
         p.refl_height_top = [0.0, min(rng.uniform(2.0, 10.0) * s, relief)]
     p.refl_shape = shape
     p.refl_shape_top = shape_top
-    # parameters of the shapes, which the two reflectors share, except the smoothing of random and Perlin surfaces (at most
-    # 15 samples, so that the surfaces keep their roughness)
+    # parameters of the shapes, which the two reflectors share, except the smoothing of random surfaces (at most 15
+    # samples, so that the surfaces keep their roughness) and of Perlin surfaces (--perlin_smooth at any zoom, so that
+    # they keep their fine roughness)
     shapes = {shape, shape_top}
     if shapes & {'gaussian', 'cauchy'}:
         p.refl_mu2 = [0.0, n2 - 1.0]
@@ -215,15 +327,21 @@ def generate(i, attempt=0):
         p.refl_fold_vergence = [0.0, 0.6]
         p.refl_fold_lambda_drift = 0.5
         p.refl_fold_amp_drift = 0.6
-    smooth = {'perlin': min(4.0 * s, 15.0), 'random': min(10.0 * s, 15.0)}
-    p.refl_smooth = smooth.get(shape, 0.0)
-    p.refl_smooth_top = smooth.get(shape_top, 0.0)
+    smooth = {'random': min(10.0 * s, 15.0)}
+    p.refl_smooth = perlin_smooth[0] if shape == 'perlin' else smooth.get(shape, 0.0)
+    p.refl_smooth_top = perlin_smooth[1] if shape_top == 'perlin' else smooth.get(shape_top, 0.0)
     meta.update(f0=f0, nl=nl, shape=shape, shape_top=shape_top, relief=relief, slope=slope)
 
     disp_min = rng.uniform(opts.disp_min[0], opts.disp_min[1]) * s
     disp_max = max(disp_min, rng.uniform(opts.disp_max[0], opts.disp_max[1]) * s)
     disp_sign = 1.0 if rng.random() < 0.5 else -1.0
-    p.delta_dip = [0.0, rng.uniform(0.0, 25.0)]
+    # listric faults in a share of the models (--p_listric, from their own random stream): each fault dips less at the
+    # bottom of the model than at its top, by one half to all of the largest decrease of the model (--delta_dip); the
+    # faults of the other models are planar
+    delta_dip = rng.uniform(opts.delta_dip[0], opts.delta_dip[1])
+    if fault_rng(i, attempt).random() >= opts.p_listric:
+        delta_dip = 0.0
+    p.delta_dip = [0.5 * delta_dip, delta_dip]
     vary_disp = bool(rng.random() < opts.p_vary_disp)
     short = vary_disp and bool(rng.random() < opts.p_short)
     p.yn_vary_disp = vary_disp
@@ -266,12 +384,34 @@ def generate(i, attempt=0):
                 p.thrust_roof = 1.0
                 p.thrust_z = [0.85, 0.9]
                 p.thrust_roof_z = [0.45, 0.55]
+                if structure_rng(i, attempt).random() < 0.5:
+                    # spread duplex: ramps far apart, so that the horses lie side by side instead of stacking
+                    p.thrust_spacing = [0.12, 0.16]
+                    structure = 'spread duplex'
             else:
                 p.nthrust = 2
                 p.thrust_back = 1.0
                 p.thrust_tip_z = [0.2, 0.45]
             nf = int(round(rng.integers(0, 3) / s))
             meta['thrust'] = structure
+        elif family == 'flower':
+            # flower-like branched fault systems, older than the faults that cut them: a steep master fault, and above it
+            # two sets of closely aligned listric branches that lean apart (negative: normal faults, a sag; positive:
+            # reverse faults, a pop-up; hybrid: a reverse master fault and first branches, the other branches normal); the
+            # displacements, the spacing of the branches and the width of the displacement decay scale with the zoom
+            frng = structure_rng(i, attempt)
+            flower = ['negative', 'negative', 'positive', 'hybrid'][int(frng.integers(0, 4))]
+            p.nflower = max(1, int(round(frng.integers(1, 3) / s)))
+            p.flower_type = flower
+            fz = frng.uniform(0.45, 0.6)
+            p.flower_z = [fz, fz + 0.2]
+            p.flower_nbranch = [2, 4]
+            p.flower_master_disp = [1.0, frng.uniform(1.0, 2.0)]
+            p.flower_disp = [0.02 * n1 * s, 0.05 * n1 * s]
+            p.flower_spacing = [min(0.08 * s, 0.2), min(0.14 * s, 0.3)]
+            p.flower_decay_width = [min(0.1 * s, 0.3), min(0.3 * s, 0.6)]
+            nf = int(round(frng.integers(0, 4) / s))
+            meta['flower'] = flower
     p.nf = nf
     p.disp = fdisp
     if vary_disp:
@@ -286,7 +426,8 @@ def generate(i, attempt=0):
         r = max(0.1, 3.0 * dmax / n1)
         p.yn_disp_decay = True
         p.disp_decay_width = [r, max(0.3, r)]
-    meta.update(family=family, nf=nf, disp=[float(v) for v in fdisp], vary_disp=vary_disp, short=short)
+    meta.update(family=family, nf=nf, disp=[float(v) for v in fdisp], vary_disp=vary_disp, short=short,
+                delta_dip=delta_dip)
 
     # Unconformities, Perlin-noise or geomorphological surfaces
     if rng.random() < opts.p_unconf:
@@ -314,13 +455,17 @@ def generate(i, attempt=0):
 
     # Imaging: point spread function, noise and distortions of migrated images
     p.psf_sigma = [12.0 * s, rng.uniform(1.0, 3.0) * s]
-    # dip-independent imaging (isotropic point spread function), mostly for thrust structures, whose low-angle thrusts,
-    # ramps and steep limbs it images like reflectors, and for high reliefs, whose steep flanks it images; otherwise in
-    # half of the models, since dip-dependent imaging leaves steep layers and the faults in them blank
-    dip_independent = bool(rng.random() < (0.8 if family == 'thrust' else (0.6 if meta.get('high_relief') else 0.5)))
-    p.yn_dip_independent = dip_independent
+    # dip-independent imaging (isotropic point spread function): mostly for thrust structures, whose low-angle thrusts,
+    # ramps and steep limbs it images like reflectors, and for high reliefs, whose steep flanks it images (the others
+    # keep the blank flanks of dip-dependent imaging); otherwise in half of the models. Dip-dependent imaging leaves
+    # steep layers, and the faults in them, blank, where no model can pick the faults, so that a model without a high
+    # relief that has steep layers next to its faults switches to dip-independent imaging (--max_steep, below)
+    draw = rng.random()
+    dip_independent = bool(draw < (0.8 if family == 'thrust' or meta.get('high_relief') else 0.5))
+    test_steep = not dip_independent and not meta.get('high_relief')
     # noise level: the RMS of the noise relative to that of the image, drawn as a fraction of the range of the noise type
     level = rng.random()
+    conv_noise, ns = False, None
     if rng.random() < 0.4:
         # migration noise of RGM: random noise in zero-offset data after a fast Stolt migration, which consists of arcs
         # that cross the reflectors; its growth with depth comes from its own random stream (RGM draws its other
@@ -337,12 +482,8 @@ def generate(i, attempt=0):
         # half a sample at any zoom, as Kirchhoff migration noise (smoother noise looks like blobs, unlike seismic noise)
         # (not convolved with dip-independent imaging, whose isotropic point spread function would turn the noise into blobs)
         conv_noise = bool(rng.random() < opts.p_conv_noise) and not dip_independent
-        noise_range = opts.noise if conv_noise else opts.speckle
-        noise_level = noise_range[0] + level * (noise_range[1] - noise_range[0])
         ns = [0.0] * 2 if conv_noise else [float(v) for v in rng.uniform(0.0, 0.5, size=2)]
-        p.noise_smooth = ns
-        p.yn_conv_noise = conv_noise
-        meta.update(noise_smooth=ns, conv_noise=conv_noise)
+        noise_level = random_noise(p, level, conv_noise, ns)
     p.noise_type = noise
     if rng.random() < 0.25:
         p.f0_bottom = f0 * rng.uniform(0.6, 0.9)
@@ -351,13 +492,32 @@ def generate(i, attempt=0):
         p.illum_smooth = 30.0 * s
         p.jitter_shift = [rng.uniform(0.0, 1.0), rng.uniform(0.0, 0.3)]
         p.jitter_gain = rng.uniform(0.0, 0.1)
-    meta.update(noise=noise, noise_level=noise_level, dip_independent=dip_independent)
 
     # RGM scales the migration noise to the RMS of the image, but random noise to the peak of the image (or of the
     # reflectivity), which makes the signal-to-noise ratio depend on the model; random noise comes instead from a second
-    # run with the same random streams, as the difference from the image without noise, scaled to the RMS of the image
+    # run with the same random streams, as the difference from the image without noise, scaled to the RMS of the image.
+    # With dip-dependent imaging and no high relief, the RGT of the first run gives the dip of the layers next to the
+    # faults: a model with steep layers there runs again with dip-independent imaging, and with speckle in place of noise
+    # convolved with the point spread function (whose smoothing comes from its own random stream)
+    p.yn_dip_independent = dip_independent
+    p.yn_rgt = test_steep
     p.noise_level = noise_level if noise == 'migration' else 0.0
     p.generate()
+    if test_steep:
+        steep = steep_share(p)
+        meta['steep'] = steep
+        p.yn_rgt = False
+        if steep > opts.max_steep:
+            dip_independent = True
+            p.yn_dip_independent = True
+            if conv_noise:
+                conv_noise = False
+                ns = [float(v) for v in imaging_rng(i, attempt).uniform(0.0, 0.5, size=2)]
+                noise_level = random_noise(p, level, conv_noise, ns)
+            p.generate()
+    if noise != 'migration':
+        meta.update(noise_smooth=ns, conv_noise=conv_noise)
+    meta.update(noise=noise, noise_level=noise_level, dip_independent=dip_independent)
     img = np.array(p.image)
     if noise != 'migration' and noise_level > 0:
         p.noise_level = 1.0
@@ -437,8 +597,10 @@ def generate_opunake(i, attempt=0):
         p.dip = [50.0, 130.0]
     p.delta_dip = [0.0, 5.0] if rng.random() < 0.5 else [0.0, 35.0]
 
+    # smoothed random noise of up to 10% of the image peak (RGM's default noise is the migration noise)
     ns = rng.uniform(0.0, 1.5, size=2)
     ns[ns < 0.5] = 0.0
+    p.noise_type = 'normal'
     p.noise_smooth = [float(ns[0]), float(ns[1])]
     p.noise_level = rng.uniform(0.0, 0.1)
     p.psf_sigma = [15.0, 5.0]

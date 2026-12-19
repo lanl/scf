@@ -8,6 +8,8 @@ All arrays are raw float32 files with the first (depth) axis fastest. The traini
 
 The data generation runs on several MPI processes with `mpirun -np <n> python generate_data.py --mpi ...` (or `srun -n <n> ...`), with one or two OpenMP threads per process (`OMP_NUM_THREADS`). Every model depends only on its index and `--seed`, so the data do not depend on the number of processes.
 
+The models have no faults, quasi-regular fault sets, thrust structures, flower-like branched fault systems, or random faults, with the shares `--p_none`, `--p_regular`, `--p_thrust` and `--p_flower` (the rest has random faults). Thrusts are mostly low-angle faults; the other faults dip 35 to 90 degrees. `--p_thrust=0` gives a high-dip-dominant data set, and `--p_regular=0 --p_flower=0 --p_thrust=0.95` a thrust-dominant one. `python generate_data.py --help` lists all options.
+
 ## Options
 
 | Option | Default | Description |

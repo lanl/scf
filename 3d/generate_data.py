@@ -15,6 +15,11 @@
 # wavelength, the layer thickness, the displacement and the lateral smoothness (not the grain of the speckle), and the
 # seismicity follows one of four scenarios (full, local, sparse, chain), with tens to thousands of events per volume.
 #
+# Fault families, by shares (--p_none, --p_regular, --p_thrust, --p_flower; the rest has random faults): no faults,
+# quasi-regular fault sets, thrust structures, flower-like branched fault systems, or random faults. The thrusts are
+# mostly low-angle faults (ramps of 15 to 40 degrees, and flats); the other faults dip 35 to 90 degrees.
+# High-dip-dominant data: --p_thrust=0; thrust-dominant data: --p_regular=0 --p_flower=0 --p_thrust=0.95.
+#
 # Parallel generation: with MPI (mpi4py), e.g., mpirun -np 64 python generate_data.py --mpi ..., every process
 # generates every 64th model; without MPI, processes can generate ranges of models (--ibeg, --iend). Every model
 # depends only on its index and --seed, so the data do not depend on the number of processes. Use OMP_NUM_THREADS=1 or 2 per
@@ -83,10 +88,11 @@ parser.add_argument('--p_conv_noise', type=float, default=0.8,
                     'to the image')
 parser.add_argument('--fwidth', type=float, default=2.0, help='width of the fault labels, samples')
 parser.add_argument('--p_none', type=float, default=0.05, help='probability of a model without faults')
-parser.add_argument('--p_regular', type=float, default=0.35,
-                    help='probability of quasi-regular (quasi-parallel) fault sets; the remaining models have random faults')
+parser.add_argument('--p_regular', type=float, default=0.35, help='probability of quasi-regular (quasi-parallel) fault sets')
 parser.add_argument('--p_thrust', type=float, default=0.25,
-                    help='probability of thrust structures (propagation, bend, imbricate, duplex or pop-up)')
+                    help='probability of thrust structures (propagation, bend, imbricate, stacked or spread duplex, or pop-up)')
+parser.add_argument('--p_flower', type=float, default=0.1,
+                    help='probability of flower-like branched fault systems; the remaining models have random faults')
 parser.add_argument('--p_high_relief', type=float, default=0.5,
                     help='share of the models without thrusts that have a high reflector relief (--high_relief)')
 parser.add_argument('--high_relief', type=float, nargs=2, default=[0.6, 1.0],
@@ -101,6 +107,8 @@ parser.add_argument('--p_vary_disp', type=float, default=0.5, help='probability 
 parser.add_argument('--p_short', type=float, default=0.5,
                     help='share of the models with varying displacement whose slip patches are small, which gives short faults')
 opts = parser.parse_args()
+if opts.p_none + opts.p_regular + opts.p_thrust + opts.p_flower > 1.0 + 1.0e-6:
+    raise SystemExit('the shares --p_none, --p_regular, --p_thrust and --p_flower add up to more than 1')
 
 UNCONF_SHAPES = ['meander_channel', 'meander_canyon', 'drainage_channel', 'drainage_canyon']
 
@@ -142,6 +150,13 @@ def migration_rng(i, attempt):
     """Random stream of the migration noise of model i, so that the models with other noise do not depend on it."""
 
     return np.random.default_rng([opts.seed, i, 4] if attempt == 0 else [opts.seed, i, 4, attempt])
+
+
+def structure_rng(i, attempt):
+    """Random stream of the flower-like branched fault systems and of the spread duplexes of model i, so that the other
+    models do not depend on them, and a flower model keeps the other properties of the random-fault model it replaces."""
+
+    return np.random.default_rng([opts.seed, i, 5] if attempt == 0 else [opts.seed, i, 5, attempt])
 
 
 def generate(i, attempt=0):
@@ -190,7 +205,8 @@ def generate(i, attempt=0):
         meta.update(dense=True, wave=wave, phase=phase)
     p.fwidth = opts.fwidth
 
-    # Faults: none, quasi-regular sets, thrust structures with a few normal faults, or random faults
+    # Faults: none, quasi-regular sets, thrust structures or flower-like branched fault systems with a few younger faults,
+    # or random faults
     r = rng.random()
     if r < opts.p_none:
         family = 'none'
@@ -198,6 +214,8 @@ def generate(i, attempt=0):
         family = 'regular'
     elif r < opts.p_none + opts.p_regular + opts.p_thrust:
         family = 'thrust'
+    elif r < opts.p_none + opts.p_regular + opts.p_thrust + opts.p_flower:
+        family = 'flower'
     else:
         family = 'normal'
 
@@ -314,6 +332,10 @@ def generate(i, attempt=0):
                 p.thrust_z = [0.85, 0.9]
                 p.thrust_roof_z = [0.5, 0.55]
                 p.thrust_disp = [20.0 * h, 25.0 * h]
+                if structure_rng(i, attempt).random() < 0.5:
+                    # spread duplex: ramps far apart, so that the horses lie side by side instead of stacking
+                    p.thrust_spacing = [0.12, 0.16]
+                    structure = 'spread duplex'
             else:
                 p.nthrust = 2
                 p.thrust_back = 1.0
@@ -321,6 +343,26 @@ def generate(i, attempt=0):
                 p.thrust_delta_strike = [5.0, 10.0]
             nf = int(round(rng.integers(0, 3) / s))
             meta['thrust'] = structure
+        elif family == 'flower':
+            # flower-like branched fault systems, older than the faults that cut them, as in 2d/generate_data.py, along a
+            # master fault of a random strike that deviates by up to 15 degrees along strike, with branches that can die out
+            # along strike
+            frng = structure_rng(i, attempt)
+            flower = ['negative', 'negative', 'positive', 'hybrid'][int(frng.integers(0, 4))]
+            p.nflower = max(1, int(round(frng.integers(1, 3) / s)))
+            p.flower_type = flower
+            fz = frng.uniform(0.45, 0.6)
+            p.flower_z = [fz, fz + 0.2]
+            p.flower_nbranch = [2, 4]
+            p.flower_master_disp = [1.0, frng.uniform(1.0, 2.0)]
+            p.flower_disp = [0.02 * n1 * s, 0.05 * n1 * s]
+            p.flower_spacing = [min(0.08 * s, 0.2), min(0.14 * s, 0.3)]
+            p.flower_decay_width = [min(0.1 * s, 0.3), min(0.3 * s, 0.6)]
+            p.flower_strike = [0.0, 180.0]
+            p.flower_delta_strike = [0.0, frng.uniform(0.0, 15.0)]
+            p.flower_radius = [frng.uniform(0.6, 1.5), 1.5]
+            nf = int(round(frng.integers(0, 4) / s))
+            meta['flower'] = flower
     p.nf = nf
     p.disp = fdisp
     if vary_disp:
